@@ -261,6 +261,22 @@ type Client struct {
 	// after decoding but before standard dispatch. See [RawNodeHandler].
 	RawNodeHandler RawNodeHandler
 
+	// ConnectGate, if non-nil, runs when WhatsApp accepts the login, before the
+	// client reports itself connected. Install it before Connect. While it runs,
+	// the read loop, keepalives and responses to this client's own requests keep
+	// working. Every other node, starting with <success>, is kept in wire order
+	// and reaches neither RawNodeHandler nor any other handler. Responses
+	// delivered during the hold also skip RawNodeHandler.
+	//
+	// Returning true processes the kept nodes in order. Returning false closes
+	// the connection without an automatic reconnect or a Disconnected event. So
+	// do more than 256 kept nodes and ConnectGateTimeout; both cancel ctx, as
+	// does the end of the connection. Discarded nodes were never acknowledged.
+	ConnectGate ConnectGate
+	// ConnectGateTimeout is the longest ConnectGate may take. Zero means
+	// [DefaultConnectGateTimeout]. Install it before Connect.
+	ConnectGateTimeout time.Duration
+
 	// ServerABPropsSync optionally completes a server AB-props task before its
 	// acknowledgement. Install before Connect. A nil handler preserves ordinary
 	// dispatch. A returned error withholds the ack; an ordinary unsuccessful sync
@@ -324,6 +340,69 @@ type Client struct {
 	// client payload already carries `passive: false`, which is what
 	// WhatsApp Web sends; the real client has no such IQ.
 	DisablePostConnectPassiveIQ bool
+
+	// NoiseHandshakeMode controls whether Connect uses classical Noise (default)
+	// or post-quantum Noise (XXkem-FS / IKkem-FS / XXkem-FSfallback with ML-KEM-512).
+	NoiseHandshakeMode NoiseHandshakeMode
+	// EnableNoiseIKResume caches the verified server static key during classical
+	// Noise XX handshakes so subsequent reconnects use 0-RTT Noise IK with
+	// automatic Noise XXfallback recovery.
+	EnableNoiseIKResume bool
+
+	serverNoiseKeysLock sync.Mutex
+	serverNoiseKeys     *ServerNoiseKeys
+}
+
+// NoiseHandshakeMode selects the Noise handshake pattern family used when connecting.
+type NoiseHandshakeMode int
+
+const (
+	// NoiseHandshakeClassical uses Noise_XX_25519_AESGCM_SHA256, or
+	// Noise_IK_25519_AESGCM_SHA256 (falling back to Noise_XXfallback_25519_AESGCM_SHA256)
+	// when cached server noise keys are present.
+	NoiseHandshakeClassical NoiseHandshakeMode = iota
+	// NoiseHandshakePQ uses Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256, or
+	// Noise_IKkem-FS+X25519+MLKEM512+AESGCM256+SHA256 (falling back to
+	// Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256) when cached server
+	// X25519 and ML-KEM-512 keys are present.
+	NoiseHandshakePQ
+)
+
+// ServerNoiseKeys holds the server static public keys learned during a Noise handshake
+// so subsequent connections can use 0-RTT Noise IK / IKkem-FS resume.
+type ServerNoiseKeys struct {
+	Static   [32]byte
+	MLKEM512 []byte
+}
+
+// GetServerNoiseKeys returns a copy of the cached server static keys, or nil if unset.
+func (cli *Client) GetServerNoiseKeys() *ServerNoiseKeys {
+	cli.serverNoiseKeysLock.Lock()
+	defer cli.serverNoiseKeysLock.Unlock()
+	if cli.serverNoiseKeys == nil {
+		return nil
+	}
+	cp := &ServerNoiseKeys{Static: cli.serverNoiseKeys.Static}
+	if len(cli.serverNoiseKeys.MLKEM512) > 0 {
+		cp.MLKEM512 = append([]byte(nil), cli.serverNoiseKeys.MLKEM512...)
+	}
+	return cp
+}
+
+// SetServerNoiseKeys sets or clears (when keys is nil) the cached server static keys
+// used for 0-RTT Noise IK / IKkem-FS resumption.
+func (cli *Client) SetServerNoiseKeys(keys *ServerNoiseKeys) {
+	cli.serverNoiseKeysLock.Lock()
+	defer cli.serverNoiseKeysLock.Unlock()
+	if keys == nil {
+		cli.serverNoiseKeys = nil
+		return
+	}
+	cp := &ServerNoiseKeys{Static: keys.Static}
+	if len(keys.MLKEM512) > 0 {
+		cp.MLKEM512 = append([]byte(nil), keys.MLKEM512...)
+	}
+	cli.serverNoiseKeys = cp
 }
 
 type groupMetaCache struct {
@@ -1021,24 +1100,37 @@ func (cli *Client) RemoveEventHandlers() {
 }
 
 func (cli *Client) makeFrameHandler(queue chan *waBinary.Node) func(ctx context.Context, data []byte) {
+	hold := cli.newConnectHold(queue)
 	return func(ctx context.Context, data []byte) {
-		cli.handleFrame(ctx, data, queue)
+		if node := cli.decodeFrame(data); node != nil {
+			hold.receive(ctx, node)
+		}
 	}
 }
 
 func (cli *Client) handleFrame(ctx context.Context, data []byte, queue chan *waBinary.Node) {
+	if node := cli.decodeFrame(data); node != nil {
+		cli.handleDecodedNode(ctx, node, queue)
+	}
+}
+
+func (cli *Client) decodeFrame(data []byte) *waBinary.Node {
 	decompressed, err := waBinary.Unpack(data)
 	if err != nil {
 		cli.Log.Warnf("Failed to decompress frame: %v", err)
 		cli.Log.Debugf("Errored frame hex: %s", hex.EncodeToString(data))
-		return
+		return nil
 	}
 	node, err := waBinary.Unmarshal(decompressed)
 	if err != nil {
 		cli.Log.Warnf("Failed to decode node in frame: %v", err)
 		cli.Log.Debugf("Errored frame hex: %s", hex.EncodeToString(decompressed))
-		return
+		return nil
 	}
+	return node
+}
+
+func (cli *Client) handleDecodedNode(ctx context.Context, node *waBinary.Node, queue chan *waBinary.Node) {
 	if h := cli.RawNodeHandler; h != nil {
 		modified, drop := h(ctx, node)
 		if drop {
